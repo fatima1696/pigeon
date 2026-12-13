@@ -1,0 +1,19 @@
+{
+  "name": "pigeon-optical-stabilizer-3d",
+  "version": "1.0.0",
+  "description": "Deterministic 9:16 60fps Three.js + HTML5 Canvas 2D scientific explainer animation of pigeon head-bobbing optical stabilization with headless Puppeteer + FFmpeg rendering and synthesized narration/SFX.",
+  "type": "module",
+  "scripts": {
+    "render": "node render.js",
+    "preview": "node render.js --serve-only"
+  },
+  "dependencies": {
+    "edge-tts-universal": "^1.4.0",
+    "kokoro-js": "^1.2.1",
+    "puppeteer": "^26.1.0",
+    "three": "^0.187.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
