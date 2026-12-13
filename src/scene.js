@@ -1520,6 +1520,7 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 container.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fd0f7); // safety fill so no pixel can ever render black behind the sky dome
 scene.fog = new THREE.FogExp2(0xdcebf7, 0.018);
 
 const envMap = createProceduralEnvironment(renderer);
@@ -1548,9 +1549,11 @@ const retinaOffscreenCtx = retinaOffscreenCanvas.getContext('2d');
 const retinaImgData = retinaOffscreenCtx.createImageData(RETINA_RES, RETINA_RES);
 
 // Post-processing Composer (RenderPass -> BokehPass -> UnrealBloomPass -> OutputPass)
+// MSAA sample count is configurable (?msaa=0|2|4) so CPU-only CI runners (SwiftShader) can trade a little edge AA for speed
+const MSAA_SAMPLES = clamp(parseInt(new URLSearchParams(window.location.search).get('msaa') ?? '4', 10) || 0, 0, 8);
 const composerTarget = new THREE.WebGLRenderTarget(WIDTH, HEIGHT, {
   type: THREE.HalfFloatType,
-  samples: 4,
+  samples: MSAA_SAMPLES,
 });
 const composer = new EffectComposer(renderer, composerTarget);
 composer.setPixelRatio(1);
