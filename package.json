@@ -9,9 +9,11 @@
   },
   "dependencies": {
     "edge-tts-universal": "^1.4.0",
-    "kokoro-js": "^1.2.1",
     "puppeteer": "^26.1.0",
     "three": "^0.187.0"
+  },
+  "optionalDependencies": {
+    "kokoro-js": "^1.2.1"
   },
   "engines": {
     "node": ">=20.0.0"
