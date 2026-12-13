@@ -148,7 +148,7 @@ function withTimeout(promise, ms, label) {
 }
 
 async function synthesizeSegmentAudio(text, rawOutPath) {
-  // Primary Engine: Microsoft Edge Neural TTS (en-US-AndrewNeural — warm, authoritative American male science baritone)
+  // Primary Engine: Microsoft Edge Neural TTS (en-US-AndrewNeural â€” warm, authoritative American male science baritone)
   if (!globalThis.__edgeTtsDisabled) {
     try {
       const { EdgeTTS } = await import('edge-tts-universal');
@@ -171,14 +171,14 @@ async function synthesizeSegmentAudio(text, rawOutPath) {
     }
   }
 
-  // Secondary Engine: Local Offline Kokoro-82M ONNX Neural TTS (am_michael — warm American male narrator)
+  // Secondary Engine: Local Offline Kokoro-82M ONNX Neural TTS (am_michael â€” warm American male narrator)
   if (!globalThis.__kokoroDisabled) {
     try {
       if (!globalThis.__kokoroInstance) {
         const { KokoroTTS } = await import('kokoro-js');
         globalThis.__kokoroInstance = await withTimeout(
           KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', { dtype: 'q8', device: 'cpu' }),
-          45000,
+          180000,
           'KokoroTTS'
         );
       }
@@ -633,21 +633,49 @@ async function generateMasterAudioTrack(footsteps) {
 // ============================================================================
 // 4. DETERMINISTIC HEADLESS PUPPETEER + FFMPEG STREAMING RENDER PIPELINE
 // ============================================================================
-async function main() {
-  const args = process.argv.slice(2);
-  const serveOnly = args.includes('--serve-only');
-  const maxFramesArg = args.find((a) => a.startsWith('--frames='));
-  const frameLimit = maxFramesArg ? parseInt(maxFramesArg.split('=')[1], 10) : TOTAL_FRAMES;
 
-  const { server, url } = await startStaticServer(__dirname, serveOnly ? 8080 : 0);
-  console.log(`[Server] Serving project at ${url}`);
-
-  if (serveOnly) {
-    console.log('[Server] Preview server active. Open in browser to watch live.');
-    return;
+// ============================================================================
+// 4. SHARDED DETERMINISTIC HEADLESS CAPTURE + FFMPEG ASSEMBLY
+// ----------------------------------------------------------------------------
+// Modes:
+//   node render.js                          -> full single-machine render (audio + all frames + mux)
+//   node render.js --shard=3 --shards=13    -> render only frames of shard 3 into build/segment_03.mp4
+//   node render.js --audio-only             -> build/master_audio.wav only
+//   node render.js --assemble               -> concat build/segment_*.mp4 + master audio -> output.mp4
+//   node render.js --frames=120             -> quick partial test render
+//   node render.js --serve-only             -> live preview server on :8080
+// Env: RENDER_MSAA (0/2/4, default 4), JPEG_QUALITY (default 95)
+// ============================================================================
+function parseArgs() {
+  const out = {};
+  for (const a of process.argv.slice(2)) {
+    const m = a.match(/^--([^=]+)(?:=(.*))?$/);
+    if (m) out[m[1]] = m[2] === undefined ? true : m[2];
   }
+  return out;
+}
 
-  console.log('[Browser] Launching headless Chrome at 1080x1920 (deviceScaleFactor=1)...');
+function resolveChromePath() {
+  try {
+    const p = puppeteer.executablePath();
+    if (typeof p === 'string' && p.length > 0 && fs.existsSync(p)) return p;
+  } catch {
+    // fall through to system discovery
+  }
+  const candidates = [
+    process.env.CHROME_PATH,
+    process.env.PUPPETEER_EXECUTABLE_PATH,
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ].filter((p) => typeof p === 'string' && p.length > 0);
+  return candidates.find((p) => fs.existsSync(p));
+}
+
+async function openScenePage(url) {
   const launchArgs = [
     '--no-sandbox',
     '--disable-setuid-sandbox',
@@ -660,162 +688,179 @@ async function main() {
     '--enable-unsafe-swiftshader',
     `--window-size=${WIDTH},${HEIGHT}`,
   ];
-
-  // On headless Linux CI without a physical GPU (e.g. GitHub Actions ubuntu-latest), explicitly select ANGLE SwiftShader
   if (process.platform === 'linux' && (process.env.GITHUB_ACTIONS === 'true' || !process.env.DISPLAY)) {
     launchArgs.push('--use-gl=angle', '--use-angle=swiftshader');
   }
-
-  let executablePath;
-  try {
-    const pupPath = puppeteer.executablePath();
-    if (typeof pupPath === 'string' && pupPath.length > 0 && fs.existsSync(pupPath)) {
-      executablePath = pupPath;
-    }
-  } catch {
-    // Fallback to system Chrome discovery below
-  }
-  if (!executablePath) {
-    const candidates = [
-      process.env.CHROME_PATH,
-      process.env.PUPPETEER_EXECUTABLE_PATH,
-      '/usr/bin/google-chrome-stable',
-      '/usr/bin/google-chrome',
-      '/usr/bin/chromium-browser',
-      '/usr/bin/chromium',
-      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    ].filter((p) => typeof p === 'string' && p.length > 0);
-    executablePath = candidates.find((p) => fs.existsSync(p));
-  }
-
+  const executablePath = resolveChromePath();
   const browser = await puppeteer.launch({
     headless: true,
     ...(executablePath ? { executablePath } : {}),
-    defaultViewport: {
-      width: WIDTH,
-      height: HEIGHT,
-      deviceScaleFactor: 1,
-    },
+    defaultViewport: { width: WIDTH, height: HEIGHT, deviceScaleFactor: 1 },
     args: launchArgs,
+    protocolTimeout: 600000,
+  });
+  const page = await browser.newPage();
+  page.on('pageerror', (err) => console.error('[PageError]', err));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') console.error('[BrowserConsole]', msg.text());
+  });
+  const msaa = process.env.RENDER_MSAA ?? '4';
+  await page.goto(`${url}/index.html?capture=1&msaa=${msaa}`, { waitUntil: 'networkidle0', timeout: 120000 });
+  await page.waitForFunction('window.__SCENE_READY__ === true && typeof window.renderFrame === "function"', {
+    timeout: 120000,
+  });
+  return { browser, page };
+}
+
+async function captureFrameRange(page, startFrame, endFrame, outFile, withAudioPath) {
+  const jpegQuality = parseInt(process.env.JPEG_QUALITY || '95', 10);
+  const count = endFrame - startFrame;
+  const ffmpegArgs = [
+    '-y', '-hide_banner', '-loglevel', 'warning',
+    '-f', 'image2pipe', '-vcodec', 'mjpeg', '-framerate', String(FPS), '-i', '-',
+  ];
+  if (withAudioPath) {
+    ffmpegArgs.push('-ss', (startFrame / FPS).toFixed(6), '-i', withAudioPath);
+  }
+  ffmpegArgs.push(
+    '-c:v', 'libx264', '-preset', 'medium', '-crf', '17',
+    '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level', '4.2',
+    '-r', String(FPS), '-g', String(FPS * 2),
+  );
+  if (withAudioPath) {
+    ffmpegArgs.push('-c:a', 'aac', '-b:a', '192k', '-t', (count / FPS).toFixed(6), '-movflags', '+faststart');
+  } else {
+    ffmpegArgs.push('-an');
+  }
+  ffmpegArgs.push(outFile);
+
+  const ff = spawn('ffmpeg', ffmpegArgs, { stdio: ['pipe', 'inherit', 'inherit'] });
+  const ffDone = new Promise((resolve, reject) => {
+    ff.on('error', reject);
+    ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`FFmpeg exited with code ${code}`))));
   });
 
-  try {
-    const page = await browser.newPage();
-    page.on('pageerror', (err) => {
-      console.error('[PageError]', err);
+  const t0 = Date.now();
+  for (let frame = startFrame; frame < endFrame; frame++) {
+    await page.evaluate((t) => window.renderFrame(t), frame / FPS);
+    // JPEG (q95) encodes several times faster than PNG in Chrome and is visually lossless before x264
+    const buf = await page.screenshot({
+      type: 'jpeg',
+      quality: jpegQuality,
+      optimizeForSpeed: true,
+      clip: { x: 0, y: 0, width: WIDTH, height: HEIGHT },
     });
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') {
-        console.error('[BrowserConsole]', msg.text());
-      }
-    });
-
-    await page.goto(`${url}/index.html?capture=1`, { waitUntil: 'networkidle0', timeout: 60000 });
-    await page.waitForFunction('window.__SCENE_READY__ === true && typeof window.renderFrame === "function"', {
-      timeout: 60000,
-    });
-    console.log('[Scene] Three.js WebGL scene, PBR procedural textures, and kinematics initialized.');
-
-    // Query exact deterministic footstep events from the Three.js biomechanical solver
-    const audioSync = await page.evaluate(() => window.getAudioSyncEvents());
-    const masterAudioPath = await generateMasterAudioTrack(audioSync.footsteps);
-
-    const effectiveDuration = (frameLimit / FPS).toFixed(4);
-    console.log(
-      `[Render] Piping ${frameLimit} deterministic frames (${WIDTH}x${HEIGHT} @ ${FPS}fps, ${effectiveDuration}s) + master audio into FFmpeg...`
-    );
-
-    const ffmpegArgs = [
-      '-y',
-      '-hide_banner',
-      '-loglevel',
-      'warning',
-      '-f',
-      'image2pipe',
-      '-vcodec',
-      'png',
-      '-framerate',
-      String(FPS),
-      '-i',
-      '-',
-      '-i',
-      masterAudioPath,
-      '-c:v',
-      'libx264',
-      '-preset',
-      'medium',
-      '-crf',
-      '17',
-      '-pix_fmt',
-      'yuv420p',
-      '-profile:v',
-      'high',
-      '-level',
-      '4.2',
-      '-r',
-      String(FPS),
-      '-c:a',
-      'aac',
-      '-b:a',
-      '192k',
-      '-movflags',
-      '+faststart',
-      '-t',
-      effectiveDuration,
-      OUTPUT_MP4,
-    ];
-
-    const ffmpegProc = spawn('ffmpeg', ffmpegArgs, {
-      stdio: ['pipe', 'inherit', 'inherit'],
-    });
-
-    const ffmpegDone = new Promise((resolve, reject) => {
-      ffmpegProc.on('error', reject);
-      ffmpegProc.on('close', (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`FFmpeg exited with non-zero code ${code}`));
-      });
-    });
-
-    const tStart = Date.now();
-    for (let frame = 0; frame < frameLimit; frame++) {
-      const timeInSeconds = frame / FPS;
-
-      await page.evaluate((t) => {
-        window.renderFrame(t);
-      }, timeInSeconds);
-
-      const pngBuffer = await page.screenshot({
-        type: 'png',
-        optimizeForSpeed: true,
-        clip: { x: 0, y: 0, width: WIDTH, height: HEIGHT },
-      });
-
-      const canContinue = ffmpegProc.stdin.write(pngBuffer);
-      if (!canContinue) {
-        await new Promise((resolve) => ffmpegProc.stdin.once('drain', resolve));
-      }
-
-      if ((frame + 1) % 120 === 0 || frame + 1 === frameLimit) {
-        const elapsedSec = (Date.now() - tStart) / 1000;
-        const rate = (frame + 1) / Math.max(0.001, elapsedSec);
-        const etaSec = (frameLimit - (frame + 1)) / Math.max(0.01, rate);
-        console.log(
-          `  [Frame ${String(frame + 1).padStart(4, ' ')}/${frameLimit}] t=${timeInSeconds.toFixed(2)}s | ${rate.toFixed(1)} fps | ETA ${etaSec.toFixed(0)}s`
-        );
-      }
+    if (!ff.stdin.write(buf)) {
+      await new Promise((resolve) => ff.stdin.once('drain', resolve));
     }
+    const done = frame - startFrame + 1;
+    if (done % 30 === 0 || frame + 1 === endFrame) {
+      const rate = done / Math.max(0.001, (Date.now() - t0) / 1000);
+      console.log(
+        `  [Frame ${frame + 1} | ${done}/${count}] ${rate.toFixed(2)} fps | ETA ${((count - done) / Math.max(0.01, rate)).toFixed(0)}s`
+      );
+    }
+  }
+  ff.stdin.end();
+  await ffDone;
+}
 
-    ffmpegProc.stdin.end();
-    await ffmpegDone;
-
-    const stats = fs.statSync(OUTPUT_MP4);
-    console.log(
-      `[Done] Rendered ${OUTPUT_MP4} (${(stats.size / (1024 * 1024)).toFixed(2)} MB, ${WIDTH}x${HEIGHT} @ ${FPS}fps)`
-    );
+async function getFootstepsFromScene(url) {
+  const { browser, page } = await openScenePage(url);
+  try {
+    const sync = await page.evaluate(() => window.getAudioSyncEvents());
+    return sync.footsteps;
   } finally {
     await browser.close();
+  }
+}
+
+function assembleOutput(masterAudioPath) {
+  const segments = fs
+    .readdirSync(BUILD_DIR)
+    .filter((f) => /^segment_\d+\.mp4$/.test(f))
+    .sort();
+  if (segments.length === 0) throw new Error('No build/segment_*.mp4 files found to assemble.');
+  const listFile = path.join(BUILD_DIR, 'segments.txt');
+  fs.writeFileSync(listFile, segments.map((s) => `file '${s}'`).join('\n'));
+  console.log(`[Assemble] Concatenating ${segments.length} segments + master audio (stream copy, no re-encode)...`);
+  execFileSync(
+    'ffmpeg',
+    [
+      '-y', '-hide_banner', '-loglevel', 'warning',
+      '-f', 'concat', '-safe', '0', '-i', listFile,
+      '-i', masterAudioPath,
+      '-map', '0:v:0', '-map', '1:a:0',
+      '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+      '-t', DURATION_SEC.toFixed(3), '-movflags', '+faststart',
+      OUTPUT_MP4,
+    ],
+    { stdio: 'inherit' }
+  );
+  const mb = (fs.statSync(OUTPUT_MP4).size / (1024 * 1024)).toFixed(2);
+  console.log(`[Done] ${OUTPUT_MP4} (${mb} MB, ${WIDTH}x${HEIGHT} @ ${FPS}fps)`);
+}
+
+async function main() {
+  const args = parseArgs();
+  fs.mkdirSync(BUILD_DIR, { recursive: true });
+
+  if (args.assemble) {
+    const audio = path.join(BUILD_DIR, 'master_audio.wav');
+    if (!fs.existsSync(audio)) throw new Error('build/master_audio.wav missing; run --audio-only first.');
+    assembleOutput(audio);
+    return;
+  }
+
+  const { server, url } = await startStaticServer(__dirname, args['serve-only'] ? 8080 : 0);
+  console.log(`[Server] Serving project at ${url}`);
+  if (args['serve-only']) {
+    console.log('[Server] Preview server active. Open the URL in a browser to watch live.');
+    return;
+  }
+
+  try {
+    if (args['audio-only']) {
+      const footsteps = await getFootstepsFromScene(url);
+      await generateMasterAudioTrack(footsteps);
+      return;
+    }
+
+    if (args.shard !== undefined) {
+      const shards = Math.max(1, parseInt(args.shards || '1', 10));
+      const shard = parseInt(args.shard, 10);
+      const per = Math.ceil(TOTAL_FRAMES / shards);
+      const start = shard * per;
+      const end = Math.min(TOTAL_FRAMES, start + per);
+      if (start >= end) {
+        console.log(`[Shard ${shard}] No frames assigned.`);
+        return;
+      }
+      console.log(`[Shard ${shard}/${shards}] Rendering frames ${start}..${end - 1} (${end - start} frames)`);
+      const { browser, page } = await openScenePage(url);
+      try {
+        const out = path.join(BUILD_DIR, `segment_${String(shard).padStart(2, '0')}.mp4`);
+        await captureFrameRange(page, start, end, out, null);
+        console.log(`[Shard ${shard}] Wrote ${out}`);
+      } finally {
+        await browser.close();
+      }
+      return;
+    }
+
+    // Single-machine full (or partial --frames=N) render
+    const frameLimit = args.frames ? Math.min(TOTAL_FRAMES, parseInt(args.frames, 10)) : TOTAL_FRAMES;
+    const { browser, page } = await openScenePage(url);
+    try {
+      const sync = await page.evaluate(() => window.getAudioSyncEvents());
+      const masterAudio = await generateMasterAudioTrack(sync.footsteps);
+      console.log(`[Render] ${frameLimit} frames (${WIDTH}x${HEIGHT} @ ${FPS}fps) -> ${OUTPUT_MP4}`);
+      await captureFrameRange(page, 0, frameLimit, OUTPUT_MP4, masterAudio);
+      console.log(`[Done] ${OUTPUT_MP4}`);
+    } finally {
+      await browser.close();
+    }
+  } finally {
     server.close();
   }
 }
